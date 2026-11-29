@@ -4399,7 +4399,7 @@ function renderOrgManage(){
   const storeRows = activeStoreList().filter(s=> regionFilter==='all' || s.region===regionFilter).sort((a,b)=>a.name.localeCompare(b.name));
   const html = `
     <details class="howto admin-only"><summary>${icon('info',15)} About Trade Supervisors & Stores<span class="howto-chev">${icon('chevron',14)}</span></summary><div class="notice admin-only">${icon('alert',16)}<div>Adding, renaming, reassigning, or removing a Trade Supervisor or Store here updates the picker lists in both this tool and the mobile Request Form. Every change is logged and visible in the Analytics export.</div></div></details>
-    <div style="display:flex;justify-content:flex-end;margin-bottom:10px;"><button class="btn sm" id="btnExportOrg">${icon('download',13)} Excel</button></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:10px;"><button class="btn sm admin-only" id="btnImportOrg">${icon('upload',13)} Import Excel</button><button class="btn sm" id="btnExportOrg">${icon('download',13)} Excel</button></div>
     <div class="panel" style="margin-bottom:16px;">
       <div class="panel-head"><div><h3>Trade Supervisors</h3><div class="panel-sub">${tsRows.length} active</div></div>
         <div class="panel-actions admin-only"><button class="btn primary" id="btnNewTs">${icon('plus',14)} New Trade Supervisor</button></div></div>
@@ -4430,6 +4430,7 @@ function renderOrgManage(){
   document.getElementById('content').innerHTML = html;
   document.getElementById('btnNewTs').addEventListener('click', ()=>openTsModal());
   document.getElementById('btnNewStore').addEventListener('click', ()=>openStoreModal());
+  document.getElementById('btnImportOrg').addEventListener('click', ()=>openImportOrgModal());
   document.getElementById('btnExportOrg').addEventListener('click', ()=>{
     const tsExport = tsRows.map(t=>({Name:t.name, Region:t.region, Stores: activeStoreList().filter(s=>s.tsId===t.id).length}));
     const storeExport = storeRows.map(s=>{ const t = tsById(s.tsId); return {Store:s.name, 'Trade Supervisor':t?t.name:'', Region:s.region, Dealer:s.dealer||''}; });
@@ -4496,6 +4497,175 @@ async function deleteTsOrStore(action, id, label){
     const res = await performAction(action, {id});
     notifyIfPending(res, 'The deletion was sent to Admin for approval.');
   }catch(e){ alert(e.message || 'Could not delete.'); }
+}
+
+/* ---- IMPORT Trade Supervisors & Stores from Excel (Admin) ----
+   Same layout as the "Excel" export: a "Stores" sheet (Store, Trade Supervisor, Region, Dealer)
+   and an optional "Trade Supervisors" sheet (Name, Region). Matching is by name.
+   New names are added, changed TS/Region/Dealer are updated, and (if ticked) TS/Stores that are
+   no longer in the file are removed — only inside the regions the file covers. */
+function orgKey(s){ return String(s==null?'':s).trim().toUpperCase().replace(/\s+/g,' '); }
+function orgHeaderKey(h){ return String(h==null?'':h).toLowerCase().replace(/[^a-z]/g,''); }
+function readOrgSheet(ws){
+  const rows = XLSX.utils.sheet_to_json(ws, {header:1, defval:'', raw:false});
+  const pick = (heads, names)=> heads.findIndex(h=> names.includes(h));
+  for(let i=0; i<Math.min(rows.length, 10); i++){
+    const heads = rows[i].map(orgHeaderKey);
+    const col = {
+      store: pick(heads, ['store','storename','stores','outlet','branch']),
+      ts: pick(heads, ['tradesupervisor','ts','tsname','supervisor','tradesupervisorname']),
+      name: pick(heads, ['name','fullname']),
+      region: pick(heads, ['region','area']),
+      dealer: pick(heads, ['dealer','dealername','account','chain']),
+    };
+    if(col.store>=0 || col.ts>=0 || col.name>=0){
+      const get = (r,k)=> col[k]>=0 ? String(r[col[k]]==null?'':r[col[k]]).trim() : '';
+      return { col, rows: rows.slice(i+1).filter(r=>r.some(c=>String(c).trim()!=='')).map(r=>({
+        store:get(r,'store'), ts:get(r,'ts'), name:get(r,'name'), region:get(r,'region').toUpperCase().replace(/\s+/g,' '), dealer:get(r,'dealer') })) };
+    }
+  }
+  return null;
+}
+function parseOrgWorkbook(wb){
+  const tsList = [], stores = [], problems = [];
+  wb.SheetNames.forEach(sn=>{
+    const parsed = readOrgSheet(wb.Sheets[sn]);
+    if(!parsed) return;
+    const isStoreSheet = parsed.col.store>=0 && (parsed.col.ts>=0 || parsed.col.name<0);
+    if(isStoreSheet){
+      parsed.rows.forEach((r,i)=>{
+        if(!r.store) return;
+        if(!r.ts){ problems.push(`"${r.store}" (sheet ${sn}, row ${i+2}) has no Trade Supervisor`); return; }
+        stores.push({name:r.store, ts:r.ts, region:r.region, dealer:r.dealer});
+      });
+    } else {
+      parsed.rows.forEach(r=>{ const n = r.name || r.ts; if(n) tsList.push({name:n, region:r.region}); });
+    }
+  });
+  return {tsList, stores, problems};
+}
+function diffOrgImport(file, removeMissing){
+  const tsAll = TS_LIST, stAll = STORE_LIST;
+  const tsByKey = {}; tsAll.forEach(t=>{ const k=orgKey(t.name); if(k && (!tsByKey[k] || (tsByKey[k].status==='deleted' && t.status!=='deleted'))) tsByKey[k]=t; });
+  const want = {};
+  file.tsList.concat(file.stores.map(s=>({name:s.ts, region:s.region}))).forEach(t=>{
+    const k = orgKey(t.name); if(!k) return;
+    if(!want[k]) want[k] = {name:t.name.trim(), region:t.region};
+    else if(!want[k].region && t.region) want[k].region = t.region;
+  });
+  const regions = new Set();
+  Object.values(want).forEach(w=>{ if(w.region) regions.add(w.region); });
+  file.stores.forEach(s=>{ if(s.region) regions.add(s.region); });
+  const d = {tsAdd:[], tsUpd:[], tsDel:[], stAdd:[], stUpd:[], stDel:[], badRegions:[...regions].filter(r=>!REGIONS.includes(r)), regions:[...regions]};
+  const tsRegionByKey = {};
+  Object.keys(want).forEach(k=>{
+    const w = want[k], t = tsByKey[k];
+    tsRegionByKey[k] = w.region || (t&&t.region) || '';
+    if(!t) d.tsAdd.push(w.name);
+    else if(t.status==='deleted' || t.name!==w.name || (w.region && w.region!==t.region)) d.tsUpd.push(w.name + (t.status==='deleted'?' (back)':'') + (w.region && w.region!==t.region && t.status!=='deleted' ? ` (${t.region||'-'} → ${w.region})` : ''));
+  });
+  const inScope = r => removeMissing && (!regions.size || regions.has(String(r||'').toUpperCase()));
+  activeTsList().forEach(t=>{ if(!want[orgKey(t.name)] && inScope(t.region)) d.tsDel.push(t.name); });
+  const stByKey = {}; stAll.forEach(s=>{ const k=orgKey(s.name); if(k && (!stByKey[k] || (stByKey[k].status==='deleted' && s.status!=='deleted'))) stByKey[k]=s; });
+  const wantSt = {};
+  file.stores.forEach(s=>{
+    const k = orgKey(s.name); if(!k || wantSt[k]) return;
+    wantSt[k] = s;
+    const cur = stByKey[k];
+    if(!cur){ d.stAdd.push(s.name); return; }
+    const curTs = tsById(cur.tsId);
+    const region = s.region || tsRegionByKey[orgKey(s.ts)] || '';
+    const ch = [];
+    if(cur.status==='deleted') ch.push('back');
+    if(!curTs || orgKey(curTs.name)!==orgKey(s.ts)) ch.push(`TS: ${curTs?curTs.name:'-'} → ${s.ts}`);
+    if(region && region!==cur.region) ch.push(`region → ${region}`);
+    if((s.dealer||'')!==(cur.dealer||'')) ch.push(`dealer → ${s.dealer||'(blank)'}`);
+    if(cur.name!==s.name.trim()) ch.push('name spelling');
+    if(ch.length) d.stUpd.push(`${s.name} (${ch.join(', ')})`);
+  });
+  activeStoreList().forEach(s=>{ if(!wantSt[orgKey(s.name)] && inScope(s.region)) d.stDel.push(s.name); });
+  return d;
+}
+function openImportOrgModal(){
+  if(!session || session.role!=='admin'){ alert('Only an Admin can import Trade Supervisors and Stores.'); return; }
+  let file = null;
+  openModal('Import Trade Supervisors & Stores', `
+    <div style="font-size:13px;line-height:1.6;margin-bottom:10px;">Upload an Excel file with the <b>updated list</b>. Use the same layout as the <b>Excel</b> button on this page:<br>
+      • Sheet <b>Stores</b>: <b>Store</b>, <b>Trade Supervisor</b>, <b>Region</b>, <b>Dealer</b><br>
+      • Sheet <b>Trade Supervisors</b> (optional): <b>Name</b>, <b>Region</b><br>
+      <span style="color:var(--ink-faint);">Tip: download the current list, change it in Excel (add / edit / delete rows), then import it here.</span></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;"><button class="btn sm" id="ioTemplate">${icon('download',13)} Download current list</button></div>
+    <div class="field"><label>Excel file (.xlsx, .xls or .csv)</label><input type="file" id="ioFile" accept=".xlsx,.xls,.csv"></div>
+    <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin-bottom:10px;"><input type="checkbox" id="ioRemove" checked style="margin-top:3px;">
+      <span>Remove Trade Supervisors and Stores that are <b>not in the file</b> <span style="color:var(--ink-faint);">(only in the regions found in the file — other regions are not touched)</span></span></label>
+    <div id="ioPreview" style="font-size:13px;line-height:1.7;"></div>
+  `, `<button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn primary" id="ioSubmit" disabled>Import</button>`, true);
+  const btn = document.getElementById('ioSubmit'), prev = document.getElementById('ioPreview'), rm = document.getElementById('ioRemove');
+  document.getElementById('ioTemplate').addEventListener('click', ()=>{
+    const tsExport = activeTsList().sort((a,b)=>a.name.localeCompare(b.name)).map(t=>({Name:t.name, Region:t.region}));
+    const storeExport = activeStoreList().sort((a,b)=>a.name.localeCompare(b.name)).map(s=>{ const t = tsById(s.tsId); return {Store:s.name, 'Trade Supervisor':t?t.name:'', Region:s.region, Dealer:s.dealer||''}; });
+    exportSheetsToExcel([{name:'Trade Supervisors', rows:tsExport}, {name:'Stores', rows:storeExport}], 'Trade-Supervisors-Stores-'+todayStr()+'.xlsx');
+  });
+  const list = a => a.length ? ` <span style="color:var(--ink-faint);">(${a.slice(0,8).map(escHtml).join('; ')}${a.length>8?' …':''})</span>` : '';
+  const showPreview = ()=>{
+    if(!file){ btn.disabled = true; return; }
+    if(!file.tsList.length && !file.stores.length){
+      prev.innerHTML = `<div class="notice" style="background:var(--danger-bg);color:var(--danger);">${icon('alert',16)}<div>No Trade Supervisors or Stores were found. Check that the columns are named <b>Store</b> and <b>Trade Supervisor</b>.</div></div>`;
+      btn.disabled = true; return;
+    }
+    const d = diffOrgImport(file, rm.checked);
+    const total = d.tsAdd.length+d.tsUpd.length+d.tsDel.length+d.stAdd.length+d.stUpd.length+d.stDel.length;
+    prev.innerHTML = `
+      <div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;">
+        <b>File:</b> ${file.stores.length} stores, ${new Set(file.stores.map(s=>orgKey(s.ts)).concat(file.tsList.map(t=>orgKey(t.name)))).size} Trade Supervisors${d.regions.length?` · regions: ${d.regions.map(escHtml).join(', ')}`:''}<br>
+        <b>Trade Supervisors</b> — new: <b>${d.tsAdd.length}</b>${list(d.tsAdd)}<br>
+        &nbsp;&nbsp;changed: <b>${d.tsUpd.length}</b>${list(d.tsUpd)}<br>
+        &nbsp;&nbsp;<span style="color:var(--danger);">removed: <b>${d.tsDel.length}</b></span>${list(d.tsDel)}<br>
+        <b>Stores</b> — new: <b>${d.stAdd.length}</b>${list(d.stAdd)}<br>
+        &nbsp;&nbsp;changed: <b>${d.stUpd.length}</b>${list(d.stUpd)}<br>
+        &nbsp;&nbsp;<span style="color:var(--danger);">removed: <b>${d.stDel.length}</b></span>${list(d.stDel)}
+      </div>
+      ${d.badRegions.length ? `<div class="notice" style="margin-top:8px;">${icon('alert',16)}<div>Unknown region name(s): <b>${d.badRegions.map(escHtml).join(', ')}</b>. Use one of: ${REGIONS.map(escHtml).join(', ')}.</div></div>` : ''}
+      ${file.problems.length ? `<div class="notice" style="margin-top:8px;">${icon('alert',16)}<div>${file.problems.length} row(s) skipped: ${file.problems.slice(0,5).map(escHtml).join('; ')}${file.problems.length>5?' …':''}</div></div>` : ''}
+      ${!total ? `<div style="margin-top:8px;color:var(--success);">Nothing to change — the list is already up to date.</div>` : `<div style="font-size:12px;color:var(--ink-faint);margin-top:6px;">A backup of the old list is saved as hidden "BACKUP" tabs in the Google Sheet. Requests and history are kept.</div>`}`;
+    btn.disabled = !total || d.badRegions.length>0;
+    btn.textContent = total ? `Import (${total} change${total===1?'':'s'})` : 'Import';
+  };
+  rm.addEventListener('change', showPreview);
+  document.getElementById('ioFile').addEventListener('change', async e=>{
+    const f = e.target.files && e.target.files[0];
+    file = null; prev.innerHTML = f ? 'Reading the file...' : ''; btn.disabled = true;
+    if(!f) return;
+    try{
+      await loadLib('xlsx');
+      const wb = XLSX.read(await f.arrayBuffer(), {type:'array'});
+      file = parseOrgWorkbook(wb);
+      showPreview();
+    }catch(err){ prev.innerHTML = `<div class="notice" style="background:var(--danger-bg);color:var(--danger);">${icon('alert',16)}<div>Could not read this file. ${escHtml(err.message||'')}</div></div>`; }
+  });
+  btn.addEventListener('click', async ()=>{
+    if(!file) return;
+    const d = diffOrgImport(file, rm.checked);
+    if((d.tsDel.length || d.stDel.length) && !confirm(`This will REMOVE ${d.tsDel.length} Trade Supervisor(s) and ${d.stDel.length} Store(s) that are not in the file. Continue?`)) return;
+    btn.disabled = true; btn.textContent = 'Importing... (up to 1 minute)';
+    try{
+      const res = await postAction('importOrg', {
+        adminPassword: session.password, confirm:'IMPORT', performedBy: session.name,
+        removeMissing: rm.checked, removeRegions: d.regions,
+        tsList: file.tsList, stores: file.stores
+      });
+      closeModal();
+      await loadFromServer();
+      renderAll();
+      alert('Import done!\n\nTrade Supervisors: '+res.tsAdded+' new, '+res.tsUpdated+' changed, '+res.tsRemoved+' removed'
+        + '\nStores: '+res.storesAdded+' new, '+res.storesUpdated+' changed, '+res.storesRemoved+' removed'
+        + (res.skippedCount ? '\n\nSkipped '+res.skippedCount+' store(s) with no Trade Supervisor.' : '')
+        + '\n\nA backup was saved as hidden BACKUP tabs in the Google Sheet.');
+    }catch(err){
+      alert('Import failed.\n\n' + (err.message||'Please try again.'));
+      btn.disabled = false; btn.textContent = 'Import';
+    }
+  });
 }
 
 
