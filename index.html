@@ -3278,16 +3278,9 @@ function renderDashboard(){
   // Warehouse aging: every warehouse + POSM that has stock, with its days in the warehouse.
   const agingRows = hasAging() ? invRows.filter(r=>r.qty>0).map(r=>{ const a = whAge(r.warehouseId, r.posmCode); return a ? {r, p:posmByCode(r.posmCode), a} : null; })
     .filter(x=>x && x.p && x.p.status!=='deleted').sort((x,y)=>y.a.days-x.a.days || y.r.qty-x.r.qty) : [];
-  // POSM per Type: how many POSM (codes with stock in this view) and how many pieces, per POSM type.
-  const typeMap = new Map();
-  invRows.forEach(r=>{
-    if(!(r.qty>0)) return; const p = posmByCode(r.posmCode); if(!p || p.status==='deleted') return;
-    const t = String(p.type||'').trim().toUpperCase() || 'NO TYPE';
-    let g = typeMap.get(t); if(!g){ g = {type:t, codes:new Set(), pcs:0}; typeMap.set(t, g); }
-    g.codes.add(p.code); g.pcs += r.qty;
-  });
-  const typeRows = [...typeMap.values()].map(g=>({type:g.type, items:g.codes.size, pcs:g.pcs})).sort((a,b)=>b.pcs-a.pcs || a.type.localeCompare(b.type));
-  const typeItemsTotal = typeRows.reduce((s,x)=>s+x.items,0), typePcsTotal = typeRows.reduce((s,x)=>s+x.pcs,0);
+  // POSM count: how many POSM codes have stock in this view, and their total pieces.
+  const posmCodesInStock = new Set(); let posmPcsInStock = 0;
+  invRows.forEach(r=>{ if(!(r.qty>0)) return; const p = posmByCode(r.posmCode); if(!p || p.status==='deleted') return; posmCodesInStock.add(p.code); posmPcsInStock += r.qty; });
 
   const html = `
     ${renderAlertPanel()}
@@ -3300,8 +3293,8 @@ function renderDashboard(){
         <div class="kpi-value">${pendingReq.length}</div><div class="kpi-delta flat">For Sorting + For Delivery</div></div>
       <div class="kpi-card kpi-click" data-kpi-go="delivered" title="Open delivery metrics"><div class="kpi-top"><span class="kpi-label">Delivered (7 days)</span><div class="kpi-icon" style="background:var(--success-bg);color:var(--success)">${icon('check',16)}</div></div>
         <div class="kpi-value">${deliveredThisWeek.length}</div><div class="kpi-delta up">Completed deliveries this week</div></div>
-      <div class="kpi-card kpi-click" id="kpiTypes" title="Open POSM per type"><div class="kpi-top"><span class="kpi-label">POSM per Type</span><div class="kpi-icon" style="background:var(--primary-tint);color:var(--primary-ink)">${icon('box',16)}</div></div>
-        <div class="kpi-value">${typeRows.length.toLocaleString()} <span style="font-size:14px;font-weight:600;color:var(--ink-soft);">${vsPl(typeRows.length,'type')}</span></div><div class="kpi-delta flat">${typeItemsTotal.toLocaleString()} POSM · ${typePcsTotal.toLocaleString()} pcs</div></div>
+      <div class="kpi-card kpi-click" data-kpi-go="stock" title="Open inventory"><div class="kpi-top"><span class="kpi-label">No. of POSM</span><div class="kpi-icon" style="background:var(--primary-tint);color:var(--primary-ink)">${icon('box',16)}</div></div>
+        <div class="kpi-value">${posmCodesInStock.size.toLocaleString()}</div><div class="kpi-delta flat">POSM codes in stock · ${posmPcsInStock.toLocaleString()} pcs</div></div>
     </div>
     <div class="section-row cols-2">
       <div class="panel"><div class="panel-head"><div><h3>Stock Level per Warehouse</h3><div class="panel-sub">Current quantity, all POSM types</div></div></div>
@@ -3346,22 +3339,6 @@ function renderDashboard(){
     renderActivityFeed();
   }));
   document.querySelectorAll('[data-nav-to]').forEach(b=>b.addEventListener('click',()=>{currentSection=b.dataset.navTo; renderAll();}));
-  const typesTile = document.getElementById('kpiTypes');
-  if(typesTile) typesTile.addEventListener('click', ()=>{
-    openModal(`POSM per Type — ${typeRows.length} ${vsPl(typeRows.length,'type')}`, `
-      <p class="login-note" style="margin-top:0;">Number of POSM and pieces in stock, per POSM type. Most pieces first.<br><span class="cell-sub">View: ${escHtml(pdfScopeLabel())}</span></p>
-      <div class="table-wrap scroll-y" style="max-height:58vh;"><table class="inv-table"><thead><tr><th>POSM Type</th><th style="text-align:right;">No. of POSM</th><th style="text-align:right;">Pcs</th></tr></thead><tbody>
-        ${typeRows.map(x=>`<tr><td class="cell-main">${escHtml(x.type)}</td><td style="text-align:right;">${x.items.toLocaleString()}</td><td class="qty-strong" style="text-align:right;">${x.pcs.toLocaleString()}</td></tr>`).join('') || '<tr><td colspan="3" class="empty-state">No POSM in stock for this filter.</td></tr>'}
-        ${typeRows.length?`<tr style="font-weight:700;border-top:2px solid var(--line, #ddd);"><td>TOTAL</td><td style="text-align:right;">${typeItemsTotal.toLocaleString()}</td><td style="text-align:right;">${typePcsTotal.toLocaleString()}</td></tr>`:''}
-      </tbody></table></div>`,
-      `<button class="btn ghost" onclick="closeModal()">Close</button>${typeRows.length?`<button class="btn" id="typesExcel">${icon('download',13)} Excel</button>`:''}`);
-    const ex = document.getElementById('typesExcel');
-    if(ex) ex.addEventListener('click', ()=>{
-      const rows = typeRows.map(x=>({'POSM Type':x.type, 'No. of POSM':x.items, Pcs:x.pcs}));
-      rows.push({'POSM Type':'TOTAL', 'No. of POSM':typeItemsTotal, Pcs:typePcsTotal});
-      exportRowsToExcel(rows, 'POSM-per-Type-'+todayStr()+'.xlsx', 'POSM per Type');
-    });
-  });
   const dispBtn = document.getElementById('btnExportDisposal');
   if(dispBtn) dispBtn.addEventListener('click', ()=>{
     const rows = [];
